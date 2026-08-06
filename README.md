@@ -4,7 +4,7 @@
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-green)
 ![Next.js](https://img.shields.io/badge/Next.js-16-black)
-![Tests](https://img.shields.io/badge/tests-22%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-35%20passing-brightgreen)
 
 **Upload your documents. Ask questions. Get grounded, cited answers — streamed in real time.**
 
@@ -57,6 +57,12 @@ one command.
 - **Observability out of the box** — Prometheus metrics + a provisioned Grafana dashboard
   (request rate, latency percentiles, error rate) with zero manual setup.
 - **Type-ahead composer** — suggests example prompts and recent conversation titles as you type.
+- **Retrieval debugger** — a superuser-only view that traces one question through every pipeline
+  stage (rewrite → cache probe → dense/sparse → fusion → rerank → selection → final prompt), showing
+  per-stage latency, each candidate's score, how far reranking moved it, and what the score floor
+  dropped.
+- **Measured retrieval quality** — a golden-dataset harness scores Recall@k / MRR / NDCG across four
+  retrieval strategies, so pipeline changes are judged by a number rather than by feel.
 
 ---
 
@@ -220,17 +226,111 @@ What actually moved the needle:
 - **Per-service memory limits** in `docker-compose.yml` so usage stays predictable under load
   instead of unbounded.
 
-Test suite: **22 tests**, backend (`pytest`), covering JWT/password-hashing correctness, text
-chunking behavior, and regression coverage for config-parsing bugs (an empty/comma-separated
-env var previously crashed the app at startup — now covered so it can't silently regress).
+Test suite: **29 tests**, backend (`pytest`), covering JWT/password-hashing correctness, text
+chunking behavior, retrieval-metric correctness, and regression coverage for config-parsing bugs
+(an empty/comma-separated env var previously crashed the app at startup — now covered so it can't
+silently regress).
+
+---
+
+## Evaluation
+
+Two harnesses, both driven by one hand-authored golden dataset
+(`backend/app/evaluation/golden_dataset.py`): 15 fixture documents and 17 questions with known
+correct source documents and known correct answers.
+
+### Retrieval
+
+`make eval-retrieval` runs a golden-dataset harness (`backend/app/evaluation/`) that measures
+retrieval quality directly — no LLM calls, no API cost, safe to re-run after any change to
+chunking, embeddings, or the fusion/rerank pipeline. It ingests 15 fixture documents into an
+isolated namespace, runs 17 known-answer questions through four retrieval strategies using the
+exact same code paths as production (`app/services/retrieval.py`), and scores each against
+Recall@k, MRR, and NDCG@k:
+
+| Strategy | Recall@5 | Recall@10 | MRR | NDCG@10 | Avg latency |
+|---|---:|---:|---:|---:|---:|
+| Dense only | 98% | 100% | 1.00 | 0.99 | 43ms |
+| BM25 (sparse) only | 94% | 94% | 0.91 | 0.92 | 18ms |
+| Hybrid (RRF) | 98% | 100% | 1.00 | 0.99 | 42ms |
+| Hybrid + reranker | 100% | 100% | 1.00 | 1.00 | 266ms |
+
+This fixture corpus is deliberately small and topically distinct (so ground truth stays
+unambiguous to hand-verify), which is why every strategy scores well — the gap between strategies
+widens on noisier, larger, more ambiguous real-world corpora. Extend it by adding entries to
+`DOCUMENTS`/`QUESTIONS` in `app/evaluation/golden_dataset.py`; nothing else needs to change.
+
+### Generation
+
+`make eval-generation` scores the *answers*, not just the retrieved chunks. Each question runs
+through the real pipeline (same retrieval, same system prompt, same LiteLLM router as production
+chat), then an LLM judge grades the result on:
+
+- **Faithfulness** — what fraction of the answer's factual claims are actually supported by the
+  retrieved context (an unsupported claim is a hallucination, even if it happens to be true)
+- **Answer relevancy** — does it address what was asked
+- **Answer correctness** — does it match the golden expected answer
+- **Hallucination rate** — share of answers containing at least one unsupported claim, plus the
+  specific offending claims, printed per-question
+
+The judge is a structured-output prompt through the existing LiteLLM router rather than Ragas or
+DeepEval — those pull in `langchain-core`/`datasets`/`pandas`, which contradicts this project's
+deliberate no-LangChain dependency stance (see `pyproject.toml`) for no capability this needs.
+
+⚠️ Unlike the retrieval harness, this one costs real tokens: **2 LLM calls per question**. Gemini's
+free tier caps this model at **20 requests/day and 5/minute**, so the harness evaluates only the
+first 8 questions by default (~16 calls). Pass a count to widen the sample on a paid key:
+`python -m app.evaluation.run_generation 17`. Results are omitted here rather than reported from a
+partial, quota-throttled run — run it against your own key to generate them.
+
+---
+
+## Retrieval debugger
+
+Aggregate metrics tell you *whether* retrieval is working; they don't tell you *why* a specific
+answer went wrong. `/debug` (superuser-only, linked in the sidebar) traces one question through
+every stage of the pipeline:
+
+```
+question → query rewrite → semantic-cache probe
+        → dense search → sparse/BM25 search → RRF fusion
+        → cross-encoder rerank → production score-floor cut
+        → the exact prompt sent to the model → (optional) answer
+```
+
+Each stage shows its own latency, every candidate chunk with its score, and — from the rerank stage
+onward — **how far each chunk moved**, so the reranker's effect is visible rather than asserted. The
+final stage separately lists what got **dropped** by the score floor / top-k cut, which is where a
+plausible-looking candidate usually disappears.
+
+A real trace, asking *"How much can I spend on food per day when travelling?"* against five
+documents:
+
+| Stage | Result |
+|---|---|
+| Dense | `expenses .761` · `travel .640` · `perdiem .632` · `incident .474` · `vpn .447` |
+| BM25 | `expenses 15.08` · `travel 6.60` · `perdiem 5.12` · `vpn 2.89` |
+| RRF fusion | `expenses` · `travel` · `perdiem` · `vpn` · `incident` |
+| Cross-encoder | `expenses 4.23` · `perdiem −9.74` ↑1 · `travel −10.48` ↓1 · `vpn −11.15` · `incident −11.20` |
+| Selected | `expenses` only — the other four fall below the −6.0 floor |
+
+That last row is the useful part: five candidates survive fusion, and the cross-encoder is what
+recognises that only one of them actually answers the question.
+
+The retrieval stages are computed locally, so tracing costs nothing. The two paid steps are opt-in:
+query rewriting only runs when a `conversation_id` is supplied, and answer generation only when the
+"Also generate the answer" toggle is on. The endpoint is gated on `is_superuser` because the
+response includes the system prompt and raw chunk text.
 
 ---
 
 ## Testing & CI
 
 ```bash
-make test     # pytest — auth, chunking, config-parsing regression tests
-make lint     # ruff (backend) + eslint (frontend)
+make test             # pytest — auth, chunking, config-parsing, eval-metric/judge tests
+make lint             # ruff (backend) + eslint (frontend)
+make eval-retrieval   # retrieval quality harness — free, no LLM calls
+make eval-generation  # answer quality harness — costs LLM tokens, see "Evaluation" above
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) runs lint + test on the backend and lint + type-check +
@@ -333,18 +433,19 @@ without touching application code (`storage.py` already speaks the plain S3 API 
 ```
 backend/
   app/
-    api/v1/endpoints/   # auth, documents, conversations, chat
+    api/v1/endpoints/   # auth, documents, conversations, chat, debug
     core/               # config, security, logging, celery, rate limiting
     crud/                # DB access layer
     models/ schemas/     # SQLAlchemy models + Pydantic schemas
     services/            # retrieval, embeddings, agent pipeline, LLM router, storage
     tasks/                # Celery document ingestion
+    evaluation/           # golden-dataset retrieval + generation eval harnesses
   alembic/               # migrations
   tests/                  # pytest suite
 frontend/
   src/
     app/                  # Next.js App Router pages
-    components/           # chat, documents, auth, layout
+    components/           # chat, documents, debug, auth, layout
     lib/                   # API client, auth context, types
 monitoring/
   prometheus.yml
@@ -358,8 +459,11 @@ monitoring/
 - **Chunking is structure-blind** — fixed 1000-char windows, no awareness of headings/tables.
 - **No relevance grading step** — retrieved chunks reach the model based on the reranker score
   alone; nothing double-checks relevance with a second LLM pass.
-- **No eval harness** — retrieval precision/recall isn't measured against a fixed test set, so
-  retrieval quality changes are currently judged by hand, not by a number.
+- **Eval set is small** — 15 documents / 17 questions, hand-authored and topically distinct. Enough
+  to catch a regression, not enough to be a benchmark; a free-tier LLM key also caps the generation
+  harness to ~8 questions per day.
+- **Single-judge generation eval** — faithfulness/hallucination scores come from one LLM judge with
+  no human-agreement calibration, so treat them as a regression signal, not ground truth.
 - **Single-region, single-instance** by default — horizontal scaling works (stateless
   backend/frontend, replica-friendly worker) but isn't wired up as infra-as-code yet.
 
@@ -368,7 +472,7 @@ monitoring/
 - LLM-based relevance grading before generation
 - Structure-aware chunking (headings/paragraphs, not raw character counts)
 - HyDE (hypothetical document embeddings) for retrieval
-- Fixed eval set + measured retrieval precision/recall
+- Larger eval set + human-calibrated judge agreement, and eval wired into CI as a regression gate
 - GPU execution provider for embedding/reranking at higher throughput
 - Terraform/CDK for the managed-services deployment path
 
