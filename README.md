@@ -4,7 +4,7 @@
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-green)
 ![Next.js](https://img.shields.io/badge/Next.js-16-black)
-![Tests](https://img.shields.io/badge/tests-58%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-111%20passing-brightgreen)
 
 **Upload your documents. Ask questions. Get grounded, cited answers — streamed in real time.**
 
@@ -16,14 +16,38 @@ one command.
 > Built as a from-scratch, end-to-end systems project: backend, retrieval pipeline, frontend,
 > observability, and infra, each verified running before moving to the next.
 
-<!-- TODO(screenshots): add a Screenshots section here once images exist. Run the stack
-     (`docker compose up -d`, http://localhost:3000) and capture:
-       docs/screenshot-chat.png      - a streamed answer with citation chips expanded
-       docs/screenshot-debugger.png  - /debug showing the rerank stage and the dropped chunks
-       docs/screenshot-compare.png   - a scoped multi-document answer calling out a conflict
-       docs/screenshot-grafana.png   - the provisioned dashboard at http://localhost:3001
-     Kept as a comment rather than an empty section: a "Screenshots" heading with no
-     screenshots under it reads worse than no heading at all. -->
+---
+
+## Screenshots
+
+**Retrieval debugger** — every pipeline stage for one question, with per-stage latency. Here RRF
+fusion ranks both documents identically at `0.833`, and the cross-encoder is what pulls them apart:
+note the ↑1 / ↓1 rank movement, and the score floor that decides what actually reaches the model.
+
+![Retrieval debugger](docs/screenshot-debugger-rerank.png)
+
+<details>
+<summary>More</summary>
+
+**Pipeline from the top** — query rewrite, semantic-cache probe, dense and sparse search.
+
+![Debugger stages](docs/screenshot-debugger.png)
+
+**Document manager** — upload, live ingestion status, chunk counts.
+
+![Documents](docs/screenshot-documents.png)
+
+**Typed provider errors** — a spent quota is reported as a quota problem, not as a broken API key,
+and says plainly that retrieval still worked. Note the citations behind it: retrieval *did* return
+both documents.
+
+![Quota error](docs/screenshot-quota-error.png)
+
+</details>
+
+> Regenerate against any running instance:
+> `cd frontend && node scripts/capture-screenshots.mjs <baseUrl> <email> <password>`
+> It uploads its own fixture documents and deletes them afterwards.
 
 ---
 
@@ -287,7 +311,7 @@ loaded, not at idle:
 | frontend | 34 MB / 200 MB |
 | redis | 13 MB / 256 MB |
 
-Test suite: **58 tests** (`pytest`), covering JWT/password-hashing correctness, text chunking,
+Test suite: **111 tests** — 85 backend (`pytest`) and 26 frontend (`vitest`), covering JWT/password-hashing correctness, text chunking,
 retrieval-metric maths, LLM-judge output parsing, fair multi-document context allocation, and
 regression coverage for two real bugs — a config-parsing crash on an empty/comma-separated env var,
 and a global top-k selection that dropped a pinned document out of a comparison entirely.
@@ -466,11 +490,140 @@ response includes the system prompt and raw chunk text.
 ## Testing & CI
 
 ```bash
-make test             # pytest — auth, chunking, config-parsing, eval-metric/judge tests
+make test             # pytest (85) + vitest (26)
 make lint             # ruff (backend) + eslint (frontend)
 make eval-retrieval   # retrieval quality harness — free, no LLM calls
 make eval-generation  # answer quality harness — costs LLM tokens, see "Evaluation" above
 ```
+
+**111 tests across five layers.** Each targets something that can break silently
+rather than padding a count with render smoke tests.
+
+| Layer | Count | What it protects |
+|---|---:|---|
+| Unit — security | 7 | JWT round-trip, tampered-signature rejection, bcrypt salting and the 72-byte truncation edge |
+| Unit — retrieval | 21 | Fair multi-document allocation, score-floor selection, structure-aware chunking |
+| Unit — evaluation | 20 | Recall@k / MRR / NDCG maths, LLM-judge output parsing |
+| Contract — API | 4 | Auth is actually enforced on chat and upload; OpenAPI schema loads |
+| Regression | 33 | Every bug in the table below, reproduced then locked down |
+| Frontend — Vitest | 26 | SSE frame parsing, citation numbering, typed error rendering |
+
+Notable cases, chosen because they're the ones that would otherwise regress unnoticed:
+
+- **SSE frames split across network reads** — a single frame arriving in two TCP
+  chunks breaks naive line-buffered parsers.
+- **Context truncation** — a fact is planted past the 600-character preview cut and
+  asserted to survive into the prompt.
+- **Fair allocation** — reproduces a measured trace where six contract chunks
+  out-ranked an invoice's only chunk, and asserts the invoice still reaches the model.
+- **Quota vs. auth** — asserts a spent quota is never rendered as "rejected the API key".
+
+**Pipeline.** Push to `main` → CI (lint, 85 pytest, 26 vitest, Next build) → on success,
+CD deploys to EC2 over AWS SSM and runs a health smoke test. Deployment uses SSM rather
+than SSH specifically so the instance needs **no inbound port opened** to GitHub's dynamic
+runner IPs. The deploy IAM user is scoped to `ssm:SendCommand` on one instance ARN.
+
+---
+
+## Problems found and fixed
+
+Each was found by measuring rather than reading, reproduced, then covered by a test.
+
+| Problem | Cause | Fix |
+|---|---|---|
+| **Model blind to 40% of every chunk** | The prompt was built from `SourceRef.snippet`, a 600-char *UI preview*, while chunks are 1000 chars. Retrieval surfaced the right passage; the answer said "the context doesn't say". | `_format_context` takes chunks and uses full text; snippet stays bounded for the UI |
+| **Stale answers after upload** | Semantic cache keyed on question embedding + tenant, with no invalidation when the document set changed. A new document returned the old document's answer. | Invalidate on ingest-complete and delete; scoped questions bypass the cache in both directions |
+| **One-sided comparisons** | Global top-k let a 7-chunk contract take all six slots; the pinned invoice never reached the model, so "do these match?" was unanswerable | Round-robin allocation across pinned documents |
+| **Only one document searched** | Cross-encoder scores non-answers near −10 against a −6.0 floor, collapsing broad queries to a single chunk | Floor only trims; never below `MIN_CONTEXT_CHUNKS` |
+| **Quota reported as a broken key** | Every provider failure rendered "check that an API key is configured" | Typed classification: quota / rate-limit / auth / timeout / unavailable / context-length |
+| **Chunks straddling sections** | Flat character splitting mixed the tail of one clause with the head of the next | Split at headings; every chunk carries its heading |
+| **Upload appeared to vanish** | Progress chip removed before the awaited list refetch returned | Await invalidation, then clear the chip |
+| **Frontend called `localhost` in prod** | `NEXT_PUBLIC_API_URL` is inlined at *build* time and was baked as localhost | Build arg set to the public origin; single-origin via Caddy |
+
+---
+
+## Load test
+
+`python backend/scripts/load_test.py [baseUrl] [email] [password]` — no external
+dependencies beyond `httpx`, and the retrieval stage consumes no LLM quota.
+
+Numbers below are from the free-tier profile (single uvicorn worker, 900 MB container
+cap, 2 vCPU), with the load generator running **outside** the container under test.
+
+**Framework throughput** — `GET /health`, no DB, no auth:
+
+| Concurrency | Throughput | p50 | p95 | Errors |
+|---:|---:|---:|---:|---:|
+| 5 | 401 req/s | 8 ms | 20 ms | 0 |
+| 10 | 340 req/s | 25 ms | 41 ms | 0 |
+| 20 | 260 req/s | 61 ms | 165 ms | 0 |
+| 50 | — | — | — | **container OOM-killed** |
+
+**Retrieval** — full hybrid search: dense + sparse query embedding, RRF fusion,
+cross-encoder rerank over 40 candidates. All CPU-bound in-process, no LLM call:
+
+| Concurrency | p50 | p95 |
+|---:|---:|---:|
+| 1 | 1,237 ms | 1,417 ms |
+| 5 | 5,054 ms | 22,218 ms |
+
+**Semantic cache** — the same question asked twice:
+
+| | Latency |
+|---|---:|
+| Cache miss (retrieve + generate) | 15,411 ms |
+| Cache hit | **44 ms** |
+
+### What the load test found
+
+**The semantic cache had never worked.** `qdrant-client` removed `.search()` in favour
+of `query_points`, so every lookup raised `AttributeError`, was caught by the surrounding
+`try/except`, logged a warning, and returned a clean miss. The application behaved
+correctly and no test failed — an advertised feature had silently never functioned, and
+every repeated question paid a full retrieval and a full LLM generation. Fixing it is the
+350× figure above. Reading the code would not have found this; the error handling was
+*correct*, it just hid a permanent failure.
+
+**The backend is OOM-killed at concurrency 50** (`OOMKilled=true`, exit 137). The cause is
+structural, not a leak: the process holds ~500 MB of ONNX weights, leaving little headroom
+inside a 900 MB cap once per-connection buffers are added. Raising the limit would move the
+number without addressing it — see the ceilings table below.
+
+**Retrieval does not scale within one process.** Going from 1 to 5 concurrent queries moves
+p95 from 1.4 s to 22 s. Reranking 40 candidates through a cross-encoder is CPU-bound, so
+concurrent requests contend for the same two cores rather than overlapping. This is the
+single strongest argument for the shared embedding service described below.
+
+---
+
+## Scalability
+
+Honest limits of the current design, and what each would take to lift.
+
+**Where it scales today.** The API and frontend are stateless and replica-safe. The
+worker is horizontally scalable — Celery with `acks_late`, so a task survives a worker
+dying. All state is in Postgres, Qdrant, Redis or S3, none of it on the container.
+
+**The binding constraint is model memory.** Each API process and each worker loads its
+own copy of the dense, sparse and cross-encoder ONNX models (~500 MB). That's why
+`UVICORN_WORKERS` defaults to 1 and scaling is by replica, not by in-process worker.
+Beyond a handful of replicas the right move is to split embedding/reranking into its own
+service so the weights are resident once per node rather than once per process — measured
+at ~150 MB of weights, so it pays for itself quickly.
+
+| Ceiling | Hit at roughly | Lift it by |
+|---|---|---|
+| Single-node memory | ~2 replicas on 2 GB | Shared embedding service; managed Qdrant/Postgres |
+| Rate limits are per-user | Any open-registration deployment | Global spend cap keyed on org, not user |
+| Semantic cache is tenant-wide | Large orgs, diverse questions | Per-user namespacing; TTL tuned from hit-rate metrics |
+| Reranker latency ~200 ms | Sustained concurrency | GPU execution provider, or rerank fewer candidates |
+| Qdrant single node | Millions of chunks | Qdrant Cloud / sharded collection |
+| Inline ingestion (free-tier profile) | Any real upload volume | Use the default profile with a Celery worker |
+
+**Not yet addressed:** no horizontal-scaling infra-as-code and no autoscaling policy. The
+ceilings above are now backed by the load test rather than reasoned from per-process
+memory alone — see the measured OOM at concurrency 50 and the retrieval contention at
+concurrency 5.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs lint + test on the backend and lint + type-check +
 build on the frontend on every push and pull request against `main`.
