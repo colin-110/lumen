@@ -1,3 +1,20 @@
+# --- deps: turn the lock file into a pinned requirements list -----------
+# A stage of its own, and not merely tidiness. Installing poetry alongside the
+# application in one stage puts poetry's own dependencies (requests, urllib3,
+# certifi, ...) into that stage's site-packages, and `pip install --prefix`
+# then treats them as already satisfied and skips them — so they never land in
+# /install, and the runtime image dies on `import requests` from inside
+# fastembed. Poetry runs where nothing else is installed and only its output
+# crosses over.
+FROM python:3.12-slim AS deps
+
+WORKDIR /app
+RUN pip install --no-cache-dir poetry==1.8.5 poetry-plugin-export
+COPY pyproject.toml poetry.lock ./
+RUN poetry export --format requirements.txt --without-hashes --only main \
+    --output /requirements.txt
+
+
 # --- builder: compile/install into a self-contained prefix --------------
 FROM python:3.12-slim AS builder
 
@@ -14,13 +31,19 @@ ENV PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# pyproject.toml declares poetry-core as its PEP 517 build backend, so a
-# plain `pip install` builds and installs correctly without the poetry CLI
-# itself — one fewer moving part, and a smaller/faster image than installing
-# poetry just to immediately disable its virtualenv.
+# Dependencies come from poetry.lock, not from pyproject's version ranges.
+# `pip install .` resolved the carets fresh on every build, so two builds of
+# the same commit could ship different versions of litellm, fastembed or
+# qdrant-client — and a green CI run said nothing about what production would
+# actually get.
+COPY --from=deps /requirements.txt /tmp/requirements.txt
+RUN pip install --prefix=/install -r /tmp/requirements.txt
+
+# The application itself, without dependency resolution: everything it needs
+# is pinned and installed above.
 COPY pyproject.toml ./
 COPY app ./app
-RUN pip install --prefix=/install .
+RUN pip install --prefix=/install --no-deps .
 
 # Prune transitive dependencies that inference never loads.
 #
@@ -53,22 +76,34 @@ RUN rm -rf $SITE/sympy $SITE/mpmath $SITE/ml_dtypes $SITE/onnx \
     # Bundled test suites in packages we *do* ship. numpy alone carries ~9MB.
     && rm -rf $SITE/numpy/_core/tests $SITE/numpy/lib/tests $SITE/numpy/f2py/tests \
               $SITE/sqlalchemy/testing \
+    # botocore ships a service definition for every AWS API — roughly 400
+    # directories, ~25MB — and this project speaks to exactly one of them.
+    # `endpoints.json`/`partitions.json` at the data root are required for
+    # endpoint resolution, so they stay; s3 is the only service kept.
+    # Measured: `du -sm botocore` 27MB -> 6MB.
+    && find $SITE/botocore/data -mindepth 1 -maxdepth 1 -type d ! -name 's3' -exec rm -rf {} + \
     # Type stubs are consumed by type checkers, never by the interpreter.
-    && find $SITE -name '*.pyi' -delete
+    && find $SITE -name '*.pyi' -delete \
+    # Bytecode caches from the install step; the runtime regenerates nothing
+    # because PYTHONDONTWRITEBYTECODE is set.
+    && find $SITE -name '__pycache__' -type d -prune -exec rm -rf {} +
 
 # --- runtime: slim, no compilers, just the installed packages + app ------
 FROM python:3.12-slim AS runtime
 
 WORKDIR /app
 
-# curl: container healthcheck. libpq5: the *runtime* Postgres client lib
-# that psycopg's compiled bindings dynamically link against — libpq-dev's
-# headers (needed only to build it) stay behind in the builder stage.
 # tesseract-ocr: OCR fallback for scanned/image-only PDF pages (see
-# app/services/document_parser.py) — a real binary, not a pip package.
+# app/services/document_parser.py) — a real binary, not a pip package, and
+# the only OS-level dependency this image still needs.
+#
+# Deliberately NOT installed any more:
+#   libpq5  psycopg is a dev-only dependency now. Alembic drives migrations
+#           through async_engine_from_config on the asyncpg URL (see
+#           alembic/env.py), so nothing in this image links against libpq.
+#   curl    only ever used by the compose healthcheck, which now calls the
+#           interpreter that is already here instead of a second HTTP client.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    libpq5 \
     tesseract-ocr \
     && rm -rf /var/lib/apt/lists/*
 
