@@ -3,16 +3,21 @@
 #
 #   docker compose -f docker-compose.yml -f docker-compose.free-tier.yml up -d
 #
-# The default stack measures ~1.73GB across nine containers and will not fit.
-# This profile removes the three services that aren't on the critical path for
-# "upload a document, ask a question":
+# The full stack (this profile's services plus grafana/prometheus, i.e. what
+# you get from `docker compose --profile monitoring up`) measures ~1.73GB
+# across nine containers and will not fit. This profile drops one service
+# that's on by default and isn't on the critical path for "upload a document,
+# ask a question":
 #
 #   worker      ~500MB  It loads a second copy of the dense+sparse ONNX models.
 #                       Removed; INGEST_INLINE=true runs ingestion inside the
 #                       API process, reusing the models already loaded there.
-#   grafana     ~173MB  dashboards
-#   prometheus   ~48MB  metrics scraping (/metrics is still exposed, so you can
-#                       scrape it from outside the box if you want it)
+#
+# grafana (~173MB) and prometheus (~48MB) aren't counted above because
+# they're off by default in docker-compose.yml itself now (profiles:
+# ["monitoring"]) — nothing to remove here. /metrics stays exposed either
+# way, so anything external can still scrape the backend without either
+# running.
 #
 # What you give up, honestly:
 #   - Ingestion no longer retries and isn't durable across an API restart. A
@@ -45,14 +50,6 @@ services:
     deploy:
       replicas: 0
 
-  prometheus:
-    deploy:
-      replicas: 0
-
-  grafana:
-    deploy:
-      replicas: 0
-
   backend:
     environment:
       - INGEST_INLINE=true
@@ -67,6 +64,11 @@ services:
       # it to a single intra-op thread here. Unset (0, "let onnxruntime
       # decide") remains the default everywhere else.
       - ONNX_THREADS=1
+      # Confirmed necessary on Render's free 512MB (OOMed loading the three
+      # models without it), not just theoretical here. Disables onnxruntime's
+      # pre-allocated memory arena per session, trading inference latency for
+      # lower peak RSS at model-load time.
+      - ONNX_DISABLE_MEM_ARENA=true
     deploy:
       resources:
         limits:

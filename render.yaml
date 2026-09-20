@@ -17,11 +17,16 @@
 # `sync: false` means "set this in the Render dashboard, not in git" — every
 # such var is a secret or a value unique to your managed-service accounts.
 #
-# Render's free web service plan is 512 MB RAM. This backend measures ~578 MB
-# with every RAM-saving flag below already applied (see README's "Running on
-# a 1GB host" section) — it is close enough to fit but can OOM under load. If
-# it does, the cheapest first thing to try is lowering RETRIEVE_CANDIDATES
-# further (e.g. to 12) before reaching for a paid plan.
+# Render's free web service plan is 512 MB RAM. The 1GB-host numbers in the
+# README ("Running on a 1GB host") don't directly apply here - measured live
+# on this deploy: ONNX_DISABLE_MEM_ARENA alone wasn't enough (OOM loading the
+# third model), RERANK_ENABLED=false was needed on top of it, and even then
+# ingesting a real document OOM'd until EMBED_BATCH_SIZE came down too. All
+# three below are load-bearing, not precautionary - confirmed by an actual
+# crash-loop, not guessed. RETRIEVE_CANDIDATES only affects per-query memory
+# during a request, not model-load or ingestion memory, so it won't help if
+# this still OOMs - EMBED_BATCH_SIZE lower than 8, or a paid plan, are the
+# next real levers.
 services:
   - type: web
     name: lumen-backend
@@ -35,8 +40,13 @@ services:
     envVars:
       - key: ENVIRONMENT
         value: production
+      # NOT "true" here on purpose. Strict mode promotes every warning below
+      # to a hard startup failure, including ALLOW_OPEN_REGISTRATION=true --
+      # which is exactly what a public/recruiter-facing demo needs. The
+      # README says as much: don't turn strict mode on for a public demo.
+      # Warnings still print to the Render logs either way.
       - key: STRICT_PRODUCTION_CHECKS
-        value: "true"
+        value: "false"
 
       # --- RAM: same trade-offs as docker-compose.free-tier.yml -----------
       - key: INGEST_INLINE
@@ -47,6 +57,30 @@ services:
         value: "1"
       - key: RETRIEVE_CANDIDATES
         value: "20"
+      # Disables onnxruntime's pre-allocated memory arena per session so each
+      # model only holds what it actually uses, trading some inference
+      # latency for lower peak RSS at load time. Kept even with the reranker
+      # off below - still real headroom for dense+sparse alone.
+      - key: ONNX_DISABLE_MEM_ARENA
+        value: "true"
+      # Confirmed necessary, not precautionary: 512MB OOMed loading all three
+      # ONNX models even with ONNX_DISABLE_MEM_ARENA above - dense+sparse
+      # alone were already close to the ceiling. This drops the third model
+      # (the cross-encoder reranker) entirely rather than shrinking it,
+      # trading real retrieval quality for actually fitting the free plan.
+      # See RERANK_ENABLED's comment in core/config.py for the eval numbers.
+      - key: RERANK_ENABLED
+        value: "false"
+      # Confirmed necessary too: ingesting a real uploaded document (batches
+      # of 64 chunks through the dense+sparse encoders, on top of the two
+      # models already resident) OOM'd even after the reranker was dropped.
+      # Unlike RERANK_ENABLED, this costs no quality - smaller batches just
+      # mean more, smaller passes through the same models, slower but
+      # identical output. Default (64) stays fine on the free-tier compose
+      # profile, which has real headroom; only this constrained a deploy
+      # needs it this low.
+      - key: EMBED_BATCH_SIZE
+        value: "8"
 
       # --- secrets: generated for you ------------------------------------
       - key: SECRET_KEY

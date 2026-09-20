@@ -202,9 +202,23 @@ class Settings(BaseSettings):
     DENSE_DIM: int = 384
     SPARSE_MODEL: str = "Qdrant/bm25"
     RERANK_MODEL: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    # Off skips loading the cross-encoder entirely (not just skipping the
+    # call) - the third ONNX model resident in memory alongside dense+sparse
+    # is what OOMs a RAM-capped host like Render's free 512MB, so this is a
+    # real functionality trade (own eval numbers: 100% Recall@5 with rerank
+    # vs 95% for BM25 alone; hybrid fusion without rerank falls somewhere
+    # between), made deliberately rather than discovered as a bug later.
+    RERANK_ENABLED: bool = True
     EMBED_BATCH_SIZE: int = 64
     # Threads fastembed's ONNX runtime may use per worker process.
     ONNX_THREADS: int = 0  # 0 => let onnxruntime decide
+    # onnxruntime pre-allocates a memory arena per session by default, sized
+    # for peak throughput rather than peak RAM. Disabling it makes each of
+    # the three models (dense/sparse/reranker) allocate only what it actually
+    # uses, at the cost of slower heap allocation instead of a pre-warmed
+    # pool. Worth it on a RAM-capped host (e.g. Render's free 512MB) where
+    # the three models loading at once is what OOMs, not query throughput.
+    ONNX_DISABLE_MEM_ARENA: bool = False
 
     CHUNK_SIZE: int = 1000
     CHUNK_OVERLAP: int = 150
