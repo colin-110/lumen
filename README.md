@@ -8,6 +8,9 @@
 
 **Upload your documents. Ask questions. Get grounded, cited answers — streamed in real time.**
 
+**Live:** [lumen-three-nu.vercel.app](https://lumen-three-nu.vercel.app) — the login form
+pre-fills a demo account with a document already processed, so it's one click to look around.
+
 Lumen is a self-hosted, production-shaped document assistant platform. It combines
 hybrid (dense + sparse) vector retrieval, a Redis-backed semantic cache, multi-provider LLM
 fallback, and a streaming chat UI, all running as a fully containerized stack you can bring up with
@@ -813,6 +816,13 @@ Render's free web services spin down after 15 minutes idle, which reads as downt
 request (a ~30–60s cold start while the ONNX models reload). A free
 [UptimeRobot](https://uptimerobot.com) monitor pinging `/health` every 5 minutes keeps it warm
 around the clock — that's the "no downtime" half of this setup, and it costs nothing.
+
+**One-click demo login.** For a public link handed to someone who just wants to look around
+(recruiters, reviewers) rather than sign up — set `NEXT_PUBLIC_DEMO_EMAIL` /
+`NEXT_PUBLIC_DEMO_PASSWORD` as Vercel build env vars, pointing at an account you've seeded and
+uploaded a document to already (`python -m scripts.seed` creates `FIRST_SUPERUSER_EMAIL` /
+`FIRST_SUPERUSER_PASSWORD`). The login form pre-fills with those values so the only action needed
+is clicking "Sign in." Unset by default — a normal deployment's login form stays blank.
 
 Gotchas worth knowing before you hit them:
 
