@@ -27,6 +27,7 @@ frontend/next-env.d.ts
 .DS_Store
 Thumbs.db
 
+
 # --- logs / local artifacts ---
 *.log
 backend_logs.txt
