@@ -337,6 +337,8 @@ async def run(
         if cached is not None:
             yield PipelineEvent("sources", cached.sources)
             yield PipelineEvent("token", cached.answer)
+            if cached.verification:
+                yield PipelineEvent("verification", cached.verification)
             yield PipelineEvent(
                 "done",
                 {"cached": True, "latency_ms": int((time.perf_counter() - start) * 1000)},
@@ -406,8 +408,11 @@ async def run(
                 import litellm
 
                 logger.warning(
-                    "Primary model failed with no tokens streamed yet; retrying against "
+                    "Model %s failed with no tokens streamed yet (%s: %s); retrying against "
                     "fallback %s",
+                    candidates[attempt - 1],
+                    type(last_exc).__name__,
+                    str(last_exc)[:300],
                     model,
                 )
                 stream = await litellm.acompletion(
@@ -458,8 +463,10 @@ async def run(
     full_text = "".join(full_text_parts)
 
     # Citation [n] is chunks[n - 1]: _build_sources numbers them from 1.
+    report = None
     if full_text and chunks and not generation_failed:
-        yield PipelineEvent("verification", verify_figures(full_text, [c.text for c in chunks]))
+        report = verify_figures(full_text, [c.text for c in chunks])
+        yield PipelineEvent("verification", report)
 
     latency_ms = int((time.perf_counter() - start) * 1000)
 
@@ -468,7 +475,7 @@ async def run(
     # a document scope it never asked for.
     if full_text and chunks and not scoped and not generation_failed:
         await semantic_cache.store(
-            search_query, full_text, [s.__dict__ for s in sources], org_str, owner_str
+            search_query, full_text, [s.__dict__ for s in sources], org_str, owner_str, report
         )
 
     yield PipelineEvent("done", {"cached": False, "latency_ms": latency_ms})

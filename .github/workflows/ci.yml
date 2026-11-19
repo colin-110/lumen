@@ -38,6 +38,12 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # Real search: indexing, hybrid fusion, ColBERT ranking and tenant
+      # filters are only meaningful against the actual engine.
+      qdrant:
+        image: qdrant/qdrant:v1.19.0
+        ports:
+          - 6333:6333
 
     env:
       POSTGRES_SERVER: localhost
@@ -48,9 +54,14 @@ jobs:
       REDIS_URL: redis://localhost:6379/0
       ENVIRONMENT: local
       SECRET_KEY: ci-only-secret-key-not-used-anywhere-real
-      # Keep tests off the network: no LLM calls, no Qdrant.
+      # No LLM calls in CI; the pipeline tests fake the model.
       SEMANTIC_CACHE_ENABLED: "false"
       RATE_LIMIT_ENABLED: "false"
+      QDRANT_URL: http://localhost:6333
+      QDRANT_COLLECTION: ci_documents
+      QDRANT_CACHE_COLLECTION: ci_cache
+      REQUIRE_SEARCH_TESTS: "1"
+      FASTEMBED_CACHE_PATH: /home/runner/.cache/fastembed
 
     steps:
       - uses: actions/checkout@v4
@@ -81,8 +92,21 @@ jobs:
       - name: Run migrations
         run: cd backend && poetry run alembic upgrade head
 
+      # The embedding, BM25 and ColBERT models (~300 MB) the search tests load.
+      - name: Cache embedding models
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/fastembed
+          key: fastembed-${{ hashFiles('backend/app/core/config.py') }}
+
+      - name: Wait for Qdrant
+        run: |
+          for i in $(seq 1 30); do curl -sf http://localhost:6333/readyz && exit 0; sleep 2; done
+          echo "Qdrant did not become ready" && exit 1
+
+      # The floor stops coverage from sliding back; raise it as it climbs.
       - name: Run Pytest
-        run: cd backend && poetry run pytest -q
+        run: cd backend && poetry run pytest -q --cov=app --cov-report=term:skip-covered --cov-fail-under=70
 
   # The Dockerfile was never built in CI, so breakage in it only surfaced at
   # deploy time — which is how a runtime image that could not `import requests`

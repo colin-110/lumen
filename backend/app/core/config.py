@@ -283,10 +283,11 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str | None = None
     OLLAMA_API_BASE: str | None = None
 
-    # flash-lite rather than flash: on the free tier the full flash alias was
-    # measured hanging for minutes under demand while flash-lite answered in
-    # about 1.5s. Pair it with a FALLBACK_MODELS entry for when it is busy.
-    PRIMARY_MODEL: str = "gemini/gemini-flash-lite-latest"
+    # A pinned flash-lite model, not a "-latest" alias (those move underneath
+    # you) and not full flash: measured 2026-11-19 on the free tier,
+    # gemini-3.5-flash-lite answered in ~1s while gemini-3.6-flash took 15s
+    # and then timed out. Pair it with FALLBACK_MODELS for when it is busy.
+    PRIMARY_MODEL: str = "gemini/gemini-3.5-flash-lite"
     FALLBACK_MODELS: Annotated[list[str], NoDecode] = []
     LLM_TIMEOUT: int = 90
     # Seconds a streaming answer may go without any output before it counts

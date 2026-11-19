@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 class CacheHit:
     answer: str
     sources: list[dict[str, Any]]
+    # The figure check computed when the answer was generated. Cached answers
+    # used to come back without one, so on a demo where most visitors ask the
+    # same questions, most visitors never saw a figure check at all.
+    verification: dict[str, Any] | None = None
 
 
 def _scope_condition(organization_id: str | None, owner_id: str) -> models.FieldCondition:
@@ -70,7 +74,11 @@ def _lookup_sync(query: str, organization_id: str | None, owner_id: str) -> Cach
     if not hits:
         return None
     payload = hits[0].payload or {}
-    return CacheHit(answer=payload.get("answer", ""), sources=payload.get("sources", []))
+    return CacheHit(
+        answer=payload.get("answer", ""),
+        sources=payload.get("sources", []),
+        verification=payload.get("verification"),
+    )
 
 
 def _store_sync(
@@ -79,6 +87,7 @@ def _store_sync(
     sources: list[dict[str, Any]],
     organization_id: str | None,
     owner_id: str,
+    verification: dict[str, Any] | None = None,
 ) -> None:
     vec = embeddings.embed_dense_one(query)
     # Recorded so a single document's deletion can invalidate exactly the
@@ -94,6 +103,7 @@ def _store_sync(
                     "question": query,
                     "answer": answer,
                     "sources": sources,
+                    "verification": verification,
                     "document_ids": document_ids,
                     "organization_id": organization_id,
                     "owner_id": owner_id,
@@ -120,11 +130,14 @@ async def store(
     sources: list[dict[str, Any]],
     organization_id: str | None,
     owner_id: str,
+    verification: dict[str, Any] | None = None,
 ) -> None:
     if not settings.SEMANTIC_CACHE_ENABLED:
         return
     try:
-        await asyncio.to_thread(_store_sync, query, answer, sources, organization_id, owner_id)
+        await asyncio.to_thread(
+            _store_sync, query, answer, sources, organization_id, owner_id, verification
+        )
     except Exception:
         logger.warning("Semantic cache write failed", exc_info=True)
 

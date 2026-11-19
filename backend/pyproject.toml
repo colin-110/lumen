@@ -67,6 +67,7 @@ pytest = "^8.3.3"
 # same failure the Celery worker hit, for the same reason (see
 # core/celery_app.run_async).
 pytest-asyncio = ">=0.26,<2.0"
+pytest-cov = "^6.0.0"
 httpx = "^0.27.2"
 # ruff formats as well as lints, so black was a second formatter that nothing
 # invoked — `make lint` only ever ran `ruff check`. Removed rather than left
@@ -134,4 +135,5 @@ asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
 markers = [
     "integration: exercises the API against a real Postgres and Redis; skipped automatically when they are unreachable",
+    "search: indexes and searches a real Qdrant with the real embedding models; skipped when Qdrant is unreachable",
 ]

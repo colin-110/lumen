@@ -74,8 +74,8 @@ DEMO_USER_PASSWORD=try-lumen-demo
 SEED_DEMO_DOCUMENTS=true
 
 GEMINI_API_KEY=$GEMINI_API_KEY
-PRIMARY_MODEL=gemini/gemini-flash-lite-latest
-FALLBACK_MODELS=gemini/gemini-3.6-flash
+PRIMARY_MODEL=gemini/gemini-3.5-flash-lite
+FALLBACK_MODELS=gemini/gemini-3.1-flash-lite,gemini/gemini-flash-lite-latest
 
 POSTGRES_USER=postgres
 POSTGRES_PASSWORD=$POSTGRES_PASSWORD

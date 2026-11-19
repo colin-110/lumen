@@ -119,12 +119,19 @@ Sign in with `FIRST_SUPERUSER_EMAIL` / `FIRST_SUPERUSER_PASSWORD` from `backend/
 
 ## Tests and evaluation
 
-These run on the host: install dependencies first with `make install-backend install-frontend` (Poetry, Python 3.12, Node 20).
+Tests are layered the way they fail in practice:
+
+| Layer | What it proves | Command |
+|---|---|---|
+| Unit | Chunking, figure checks, name detection, the chat pipeline's every branch (LLM faked) | `make test-unit` |
+| Integration | API, ingestion, streaming chat and rate limits against real Postgres + Redis | `make test` |
+| Search | Indexing, hybrid + ColBERT ranking, tenant filters and the semantic cache against a real Qdrant with the real models | `make test` (with Qdrant running) |
+| End to end | A real browser: pre-filled login, cited streaming answers, auto comparison, upload to delete, account isolation | `cd frontend && npm run e2e` |
+| Smoke | A deployment is usable: health, TLS, login, indexed demo docs, CORS, one answer | `python backend/scripts/smoke_test.py <api-url> --origin <site>` and `E2E_BASE_URL=<site> npm run e2e:smoke` |
+
+CI runs everything except the end-to-end suite (which needs an LLM key) on every push, with a coverage floor. The backend suite needs Poetry and Python 3.12; the browser tests need the stack up (`docker compose up`) and Chromium (`npx playwright install chromium`).
 
 ~~~bash
-make test-unit         # backend unit tests, no services needed
-make test              # full backend suite (needs Postgres + Redis) and frontend tests
-make lint
 make eval-retrieval    # Recall@k, MRR and NDCG against the golden dataset
 ~~~
 
