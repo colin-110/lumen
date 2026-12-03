@@ -1,16 +1,14 @@
 # Lumen
 
-Self-hosted document assistant combining hybrid retrieval, semantic caching, asynchronous ingestion, multi-provider LLM fallback, and streaming answers with source citations.
+Ask questions about your documents and get answers that cite the exact passage they came from. If an answer contains a number its source doesn't, Lumen flags it.
 
-[Live demo](https://lumen-three-nu.vercel.app) (the login form is pre-filled with a demo account)
+**[Live demo](https://lumen-three-nu.vercel.app)**: the login form is pre-filled with a demo account.
 
 ![Lumen chat](docs/screenshot-chat.png)
 
 ## Problem
 
-A document QA system needs more than an LLM call. Retrieval quality, ingestion latency, cache behavior, tenant isolation, and failure handling all affect the backend's correctness and user experience.
-
-Lumen treats retrieval as an observable pipeline rather than a black box.
+A useful document Q&A app needs more than one call to a language model. It has to find the right passage, take uploads without making people wait, keep each user's documents separate and keep working when a model provider fails. Lumen does that with keyword and vector search together, background processing for uploads, a cache for repeated questions and a fallback to a second provider. Each step can be measured, so retrieval is not a black box.
 
 ## Architecture
 
